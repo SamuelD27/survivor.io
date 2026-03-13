@@ -30,7 +30,7 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image
-from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
+from transformers import AutoModelForImageTextToText, AutoProcessor
 
 from vision import FrameGrabber
 from controller import BluetoothMouseController
@@ -44,22 +44,17 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REF_DIR = os.path.join(BASE_DIR, "ref_images")
 
 # ---------------------------------------------------------------------------
-# >>>>>>>>>> MODEL CONFIGURATION -- SET YOUR MODEL PATH HERE <<<<<<<<<<
+# >>>>>>>>>> MODEL CONFIGURATION <<<<<<<<<<
 # ---------------------------------------------------------------------------
-# Point this to your local Qwen3-VL (or Qwen2.5-VL) weights directory.
-# Examples:
-#   HF cache symlink:  /home/samsam/models/Qwen3-VL
-#   Direct HF hub ID:  "Qwen/Qwen2.5-VL-72B-Instruct"  (auto-downloads)
+# nvidia/Qwen3.5-397B-A17B-NVFP4 -- MoE VL model, NVFP4-quantized for
+# Grace Blackwell hardware FP4 support. 397B total params, 17B active.
+# ~250GB on disk, requires NVFP4-aware runtime.
 #
-# For 128GB unified VRAM on GX10:
-#   - Qwen2.5-VL-72B-Instruct  fits comfortably in ~40-50GB at bf16
-#   - Qwen2.5-VL-7B-Instruct   fits in ~15GB, good for testing
+# Download:
+#   hf download nvidia/Qwen3.5-397B-A17B-NVFP4 --max-workers 32
 #
-# To download weights:
-#   hf download Qwen/Qwen2.5-VL-72B-Instruct --max-workers 32
-#
-# Then set the path to the HF cache directory or a symlink:
-QWEN_MODEL_PATH = "Qwen/Qwen2.5-VL-72B-Instruct"
+# Or point to a local directory / symlink:
+QWEN_MODEL_PATH = "nvidia/Qwen3.5-397B-A17B-NVFP4"
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
@@ -109,8 +104,13 @@ SKILL_PRIORITY_TEXT = """\
 
 class QwenVisionBrain:
     """
-    Loads Qwen2.5-VL (or Qwen3-VL) and provides a simple interface for
-    passing game frames and extracting pixel coordinates from the response.
+    Loads nvidia/Qwen3.5-397B-A17B-NVFP4 (or any Qwen VL variant) and
+    provides a simple interface for passing game frames and extracting
+    pixel coordinates from the response.
+
+    The NVFP4 model ships pre-quantized -- weights are already in FP4
+    format. No additional quantization config is needed at load time;
+    the quantization parameters are embedded in hf_quant_config.json.
     """
 
     def __init__(self, model_path: str, device: str = "cuda"):
@@ -121,38 +121,28 @@ class QwenVisionBrain:
 
     def load(self):
         """
-        Load the model and processor into GPU memory.
+        Load the NVFP4 model and processor into GPU memory.
 
-        On GX10 with 128GB unified VRAM, the 72B model fits at bf16.
-        Adjust torch_dtype or quantization as needed for your setup.
+        nvidia/Qwen3.5-397B-A17B-NVFP4 is pre-quantized to FP4.
+        On GX10 Grace Blackwell with 128GB unified memory and hardware
+        FP4 support, this loads directly without further quantization.
         """
         logger.info("Loading Qwen VL model from: %s", self.model_path)
-        logger.info("This may take a few minutes for large models...")
+        logger.info("This may take several minutes for the 397B MoE model...")
 
         self.processor = AutoProcessor.from_pretrained(
             self.model_path,
             trust_remote_code=True,
         )
 
-        self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+        # AutoModelForImageTextToText auto-detects the correct model class
+        # from the config. NVFP4 quantization config is embedded in the
+        # model's hf_quant_config.json -- no manual quant args needed.
+        self.model = AutoModelForImageTextToText.from_pretrained(
             self.model_path,
             torch_dtype=torch.bfloat16,
             device_map="auto",
             trust_remote_code=True,
-            # --------------------------------------------------------
-            # QUANTIZATION OPTIONS (uncomment ONE if needed):
-            #
-            # For bf16 (default, uses ~40-50GB for 72B):
-            #   (no extra args needed, torch_dtype=torch.bfloat16 above)
-            #
-            # For NF4 quantization (~20GB for 72B):
-            #   load_in_4bit=True,
-            #   bnb_4bit_compute_dtype=torch.bfloat16,
-            #   bnb_4bit_quant_type="nf4",
-            #
-            # For 8-bit quantization (~35GB for 72B):
-            #   load_in_8bit=True,
-            # --------------------------------------------------------
         )
 
         logger.info("Qwen VL model loaded successfully on device: %s", self.device)
