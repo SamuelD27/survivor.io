@@ -46,15 +46,10 @@ REF_DIR = os.path.join(BASE_DIR, "ref_images")
 # ---------------------------------------------------------------------------
 # >>>>>>>>>> MODEL CONFIGURATION <<<<<<<<<<
 # ---------------------------------------------------------------------------
-# nvidia/Qwen3.5-397B-A17B-NVFP4 -- MoE VL model, NVFP4-quantized for
-# Grace Blackwell hardware FP4 support. 397B total params, 17B active.
-# ~250GB on disk, requires NVFP4-aware runtime.
-#
-# Download:
-#   hf download nvidia/Qwen3.5-397B-A17B-NVFP4 --max-workers 32
-#
-# Or point to a local directory / symlink:
-QWEN_MODEL_PATH = "nvidia/Qwen3.5-397B-A17B-NVFP4"
+# ig1/Qwen3-VL-30B-A3B-Instruct-NVFP4 -- MoE VL model, NVFP4-quantized.
+# 30B total params, 3B active. ~19GB on disk, ~10GB in VRAM.
+# Leverages Grace Blackwell hardware FP4 support on the GX10.
+QWEN_MODEL_PATH = "ig1/Qwen3-VL-30B-A3B-Instruct-NVFP4"
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
@@ -128,7 +123,7 @@ class QwenVisionBrain:
         FP4 support, this loads directly without further quantization.
         """
         logger.info("Loading Qwen VL model from: %s", self.model_path)
-        logger.info("This may take several minutes for the 397B MoE model...")
+        logger.info("This may take a minute for the 30B MoE model...")
 
         self.processor = AutoProcessor.from_pretrained(
             self.model_path,
