@@ -1,0 +1,9 @@
+# Survivor.io Bot - Dependencies
+# Install system deps first: sudo apt install bluez bluez-tools libdbus-1-dev libglib2.0-dev
+
+# Vision pipeline
+opencv-python>=4.8.0
+numpy>=1.24.0
+
+# BlueZ / D-Bus interaction for Bluetooth HID controller
+dbus-python>=1.3.2

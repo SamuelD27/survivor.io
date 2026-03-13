@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual environments
+venv/
+.venv/
+*.egg
+
+# Model weights
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.onnx
+*.bin
+
+# Environment / secrets
+.env
+.env.*
+
+# Logs
+*.log
+log/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Dev artifacts
+checking/
+templates/
+review/
+.ipynb_checkpoints/
+
+# Wandb / training outputs
+wandb/
+outputs/
+checkpoints/
