@@ -1,0 +1,135 @@
+{
+  "name": "default",
+  "description": "Menu navigation to start a level + gameplay joystick loop",
+  "frame_size": [1080, 1920],
+  "phases": {
+    "menu": {
+      "description": "Navigate from main screen to gameplay with timed taps",
+      "loop": false,
+      "actions": [
+        {
+          "type": "wait",
+          "duration": 2.0,
+          "comment": "Wait for game to load"
+        },
+        {
+          "type": "click",
+          "x": 540,
+          "y": 1650,
+          "comment": "Tap main challenge button"
+        },
+        {
+          "type": "wait",
+          "duration": 1.5,
+          "comment": "Wait for challenge list"
+        },
+        {
+          "type": "click",
+          "x": 540,
+          "y": 600,
+          "comment": "Tap first level card"
+        },
+        {
+          "type": "wait",
+          "duration": 1.0,
+          "comment": "Wait for chapter info popup"
+        },
+        {
+          "type": "click",
+          "x": 400,
+          "y": 1500,
+          "comment": "Tap Start button"
+        },
+        {
+          "type": "wait",
+          "duration": 1.5,
+          "comment": "Wait for select skill screen"
+        },
+        {
+          "type": "click",
+          "x": 780,
+          "y": 1750,
+          "comment": "Tap Confirm on select skill"
+        },
+        {
+          "type": "wait",
+          "duration": 1.0,
+          "comment": "Wait for starting info"
+        },
+        {
+          "type": "click",
+          "x": 540,
+          "y": 960,
+          "comment": "Tap to dismiss starting info"
+        },
+        {
+          "type": "wait",
+          "duration": 2.0,
+          "comment": "Wait for gameplay to begin"
+        }
+      ]
+    },
+    "gameplay": {
+      "description": "Circular joystick movement pattern (8 directions)",
+      "loop": true,
+      "actions": [
+        {
+          "type": "joystick",
+          "dx": 80,
+          "dy": 0,
+          "duration": 1.5,
+          "comment": "Move right"
+        },
+        {
+          "type": "joystick",
+          "dx": 56,
+          "dy": 56,
+          "duration": 1.5,
+          "comment": "Move down-right"
+        },
+        {
+          "type": "joystick",
+          "dx": 0,
+          "dy": 80,
+          "duration": 1.5,
+          "comment": "Move down"
+        },
+        {
+          "type": "joystick",
+          "dx": -56,
+          "dy": 56,
+          "duration": 1.5,
+          "comment": "Move down-left"
+        },
+        {
+          "type": "joystick",
+          "dx": -80,
+          "dy": 0,
+          "duration": 1.5,
+          "comment": "Move left"
+        },
+        {
+          "type": "joystick",
+          "dx": -56,
+          "dy": -56,
+          "duration": 1.5,
+          "comment": "Move up-left"
+        },
+        {
+          "type": "joystick",
+          "dx": 0,
+          "dy": -80,
+          "duration": 1.5,
+          "comment": "Move up"
+        },
+        {
+          "type": "joystick",
+          "dx": 56,
+          "dy": -56,
+          "duration": 1.5,
+          "comment": "Move up-right"
+        }
+      ]
+    }
+  }
+}
