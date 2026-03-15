@@ -461,22 +461,22 @@ def main():
             now = time.monotonic()
 
             if screen_state == "static":
-                # Pause playback, handle static screen
-                player.stop(controller)
-
                 has_model = brain is not None and brain.model is not None
                 if has_model and (now - last_qwen_call) >= QWEN_COOLDOWN:
+                    # Pause playback, let Qwen handle the static screen
+                    player.stop(controller)
                     handle_static_screen(frame, controller, brain)
                     last_qwen_call = time.monotonic()
+                    diff_detector.reset()  # expect screen to change after click
                 elif not has_model and (now - last_qwen_call) >= QWEN_COOLDOWN:
                     # No-model fallback: tap center
+                    player.stop(controller)
                     h, w = frame.shape[:2]
                     logger.info("STATIC (no-model): tapping center (%d, %d)", w // 2, h // 2)
                     controller.click(w // 2, h // 2)
                     last_qwen_call = time.monotonic()
                     time.sleep(0.5)
-
-                diff_detector.reset()  # expect screen to change after our action
+                    diff_detector.reset()  # expect screen to change after click
             else:
                 # Run playback sequence
                 phase_done = player.tick(controller)
