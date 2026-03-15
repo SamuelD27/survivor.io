@@ -112,25 +112,55 @@ To move the cursor to an absolute position `(tx, ty)`:
 3. iPhone sees GX10 as a mouse; AssistiveTouch cursor appears
 4. L2CAP channels established; bot can now send HID reports
 
-## Component 3: Main Loop (`main.py`)
+## Component 3: Brain (`main.py`, `frame_diff.py`, `playback.py`)
 
-The decision engine that ties vision to control.
+The decision engine uses two modes based on frame comparison:
+
+### State Detection (`frame_diff.py`)
+- Compares consecutive frames using mean absolute pixel difference
+- If frames match (diff < threshold) for N consecutive ticks -> **static**
+- If frames differ -> **dynamic**
+- Threshold of ~3.0 handles JPEG compression artifacts from AirPlay
+
+### Static Screen Handler (Qwen3-VL)
+- Activated when screen is static (overlays, popups, skill choice, chests)
+- Qwen VL reads the screen, identifies buttons/cards, returns click coordinates
+- Single unified prompt handles all static screen types
+- Cooldown between calls to avoid hammering the model
+
+### Dynamic Screen Handler (`playback.py`)
+- Activated when screen is changing (menus transitioning, gameplay)
+- Executes hardcoded action sequences from JSON files (`sequences/`)
+- Two phases: `menu` (navigate to gameplay) and `gameplay` (joystick pattern)
+- Gameplay phase loops a circular movement pattern indefinitely
+- Pauses automatically when a static screen is detected (Qwen takes over)
+- Resumes when screen becomes dynamic again
+
+### Sequence Format (`sequences/*.json`)
+- Actions: `click(x,y)`, `drag(x1,y1,x2,y2)`, `joystick(dx,dy,duration)`, `wait(duration)`
+- Phases can be looping (gameplay) or one-shot (menu navigation)
+- Coordinates are in frame pixels (1080x1920 portrait)
 
 ### Loop Structure
 ```
 while running:
     frame = vision.grab_frame()
-    game_state = process_frame(frame)     # future: CV-based detection
-    action = decide_action(game_state)    # future: strategy logic
-    controller.execute(action)
-    sleep(tick_interval)
+    screen_state = diff_detector.update(frame)   # "static" or "dynamic"
+
+    if screen_state == "static":
+        player.stop(controller)                    # pause playback
+        handle_static_screen(frame, controller, brain)  # Qwen decides
+        diff_detector.reset()                      # expect change after click
+    else:
+        player.tick(controller)                    # run next playback action
 ```
 
 ### Features
-- Configurable tick rate (default: 30 fps)
+- Configurable tick rate (default: 10 ticks/sec)
 - Periodic health checks on capture source
 - Graceful shutdown (Ctrl+C) -- kills UxPlay, closes BT sockets
 - `--mock` mode for testing without any hardware
+- `--no-model` mode for playback-only (no Qwen, taps center on static screens)
 
 ## System Dependencies
 
