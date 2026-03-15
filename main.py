@@ -1,21 +1,22 @@
 """
-main.py - Hybrid Vision-Language + OpenCV Brain for Survivor.io Bot
+main.py - Frame-Diff + Playback Brain for Survivor.io Bot
 
 Architecture:
-    Frontal Lobe (Qwen3-VL) -- UI understanding, OCR, skill selection
-    Cerebellum   (OpenCV)   -- Real-time XP vacuum via HSV color detection
+    FrameDiffDetector  -- Classifies screen as 'static' or 'dynamic'
+    SequencePlayer     -- Plays hardcoded action sequences (menu nav, gameplay)
+    QwenVisionBrain    -- Handles static screens (skill choice, menus, popups)
 
-Three-state finite state machine:
-    STATE 1: UI_MENU        -- Qwen3-VL reads menus, clicks Start/Next/Confirm
-    STATE 2: SKILL_SELECT   -- Qwen3-VL picks best skill from priority list
-    STATE 3: GAMEPLAY       -- OpenCV HSV filtering + center-of-mass joystick
+Two-mode loop:
+    DYNAMIC  -- SequencePlayer drives joystick / menu clicks
+    STATIC   -- Qwen VL reads the screen and clicks the best action
 
 Vision (AirPlay) and Control (Bluetooth HID) are untouched from the legacy bot.
 
 Usage:
     sudo python3 main.py                          # AirPlay + Qwen3-VL
     sudo python3 main.py --mock                   # Mock mode, no hardware
-    sudo python3 main.py --mock --tick-rate 5     # Slow ticks for debugging
+    sudo python3 main.py --mock --no-model         # No Qwen, tap center on static
+    sudo python3 main.py --mock --tick-rate 5      # Slow ticks for debugging
 """
 
 import argparse
@@ -28,12 +29,20 @@ import time
 
 import cv2
 import numpy as np
-import torch
-from PIL import Image
-from transformers import AutoModelForImageTextToText, AutoProcessor
 
-from vision import FrameGrabber
 from controller import BluetoothMouseController
+from frame_diff import FrameDiffDetector
+from playback import SequencePlayer
+from vision import FrameGrabber
+
+# Qwen VL dependencies -- optional for --no-model mode
+try:
+    import torch
+    from PIL import Image
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+    _HAS_MODEL_DEPS = True
+except ImportError:
+    _HAS_MODEL_DEPS = False
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +51,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REF_DIR = os.path.join(BASE_DIR, "ref_images")
+DEFAULT_SEQUENCE = os.path.join(BASE_DIR, "sequences", "default.json")
 
 # ---------------------------------------------------------------------------
 # >>>>>>>>>> MODEL CONFIGURATION <<<<<<<<<<
@@ -57,40 +67,38 @@ QWEN_MODEL_PATH = "ig1/Qwen3-VL-30B-A3B-Instruct-NVFP4"
 # ---------------------------------------------------------------------------
 FRAME_W = 1080
 FRAME_H = 1920
-PLAYER_CX = FRAME_W // 2
-PLAYER_CY = FRAME_H // 2
 JOYSTICK_X = FRAME_W // 2
 JOYSTICK_Y = int(FRAME_H * 0.72)
 
-# ---------------------------------------------------------------------------
-# HSV ranges for XP gem detection (OpenCV gameplay state)
-# ---------------------------------------------------------------------------
-XP_HSV_RANGES = [
-    {"name": "green", "lower": np.array([35, 80, 80]), "upper": np.array([85, 255, 255])},
-    {"name": "blue", "lower": np.array([90, 80, 80]), "upper": np.array([130, 255, 255])},
-    {"name": "gold", "lower": np.array([15, 100, 150]), "upper": np.array([35, 255, 255])},
-]
-XP_MIN_PIXELS = 50
-JOYSTICK_MAGNITUDE = 80
-
-# ---------------------------------------------------------------------------
-# Skill Choice HSV detection (still OpenCV -- fast gate before calling Qwen)
-# ---------------------------------------------------------------------------
-SKILL_CHOICE_YELLOW_LOWER = np.array([20, 150, 200])
-SKILL_CHOICE_YELLOW_UPPER = np.array([35, 255, 255])
-BANNER_Y_START = 0.12
-BANNER_Y_END = 0.25
-
 # How long to wait between Qwen calls to avoid hammering the model (seconds)
-QWEN_COOLDOWN = 1.0
+QWEN_COOLDOWN = 1.5
 
 # ---------------------------------------------------------------------------
-# Skill priority list for the Qwen prompt
+# Unified Qwen prompt for ALL static screens
 # ---------------------------------------------------------------------------
-SKILL_PRIORITY_TEXT = """\
-1. Twinborn Type-A Drone  OR  Twinborn Type-B Drone  (HIGHEST PRIORITY - always pick if visible)
+STATIC_SCREEN_PROMPT = """\
+You are a game automation agent for the mobile game Survivor.io.
+The screenshot shows a STATIC game screen -- it could be a menu, popup, \
+skill choice overlay, chest reward, or any other non-gameplay UI.
+
+If this is a SKILL CHOICE screen (level-up card selection), use this priority:
+1. Twinborn Type-A Drone  OR  Twinborn Type-B Drone  (HIGHEST PRIORITY)
 2. Energy Cube  OR  HE Fuel  OR  Ammo Thruster  OR  Hi-Power Bullet  (passive buffs)
-3. Funnel Gun  OR  Lightning Emitter  OR  Drill Shot  OR  Soccer Ball  (secondary weapons)"""
+3. Funnel Gun  OR  Lightning Emitter  OR  Drill Shot  OR  Soccer Ball  (secondary weapons)
+Pick the highest-priority skill visible. If none are visible, pick the leftmost card.
+
+For ANY other screen (menu, popup, chest, reward, etc.):
+Look for any clickable button: "Start", "Next", "Confirm", "OK", "Tap to Continue", \
+"Claim", "Collect", or any similar action button.
+
+INSTRUCTIONS:
+1. Identify the screen type.
+2. Determine the best element to click.
+3. Return ONLY the center pixel coordinates of that element as (X, Y).
+4. If unsure, return ({cx}, {cy}) to tap the center of the screen.
+
+The frame resolution is {w}x{h} pixels. Return ONLY coordinates in format (X, Y). \
+No explanation."""
 
 
 # ===========================================================================
@@ -234,77 +242,17 @@ class QwenVisionBrain:
 
 
 # ===========================================================================
-# State Detection (lightweight OpenCV gate -- avoids calling Qwen every tick)
+# Static Screen Handler (Qwen reads and clicks)
 # ===========================================================================
 
-def detect_skill_choice_banner(frame: np.ndarray) -> bool:
+def handle_static_screen(frame: np.ndarray, controller, brain: QwenVisionBrain):
     """
-    Fast HSV check for the yellow 'Skill Choice' banner.
-    Returns True if the level-up overlay is visible.
-    """
-    h, w = frame.shape[:2]
-    y1 = int(h * BANNER_Y_START)
-    y2 = int(h * BANNER_Y_END)
-    roi = frame[y1:y2, :]
+    Handle a static screen by asking Qwen VL for the best click target.
 
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, SKILL_CHOICE_YELLOW_LOWER, SKILL_CHOICE_YELLOW_UPPER)
-
-    yellow_pixels = cv2.countNonZero(mask)
-    roi_area = mask.shape[0] * mask.shape[1]
-    return (yellow_pixels / max(roi_area, 1)) > 0.15
-
-
-def detect_dark_overlay(frame: np.ndarray) -> bool:
-    """
-    Check if the frame has a dark semi-transparent overlay (menu/popup).
-    This triggers the UI_MENU state for Qwen to handle.
+    Falls back to tapping center if coordinate parsing fails.
     """
     h, w = frame.shape[:2]
-    center_roi = frame[h // 3: 2 * h // 3, w // 4: 3 * w // 4]
-    return center_roi.mean() < 80
-
-
-def detect_state(frame: np.ndarray) -> str:
-    """
-    Lightweight state detection using OpenCV only.
-
-    Returns:
-        "SKILL_SELECT" -- Level-up card overlay visible
-        "UI_MENU"      -- Dark overlay / menu detected (needs Qwen)
-        "GAMEPLAY"     -- No UI overlays, active gameplay
-    """
-    if detect_skill_choice_banner(frame):
-        return "SKILL_SELECT"
-
-    if detect_dark_overlay(frame):
-        return "UI_MENU"
-
-    return "GAMEPLAY"
-
-
-# ===========================================================================
-# State 1: UI Menu (Qwen handles Start/Next/Confirm buttons)
-# ===========================================================================
-
-UI_MENU_PROMPT = """\
-You are a game automation agent for the mobile game Survivor.io.
-The screenshot shows a menu, popup, or lobby screen.
-
-Your task:
-1. Look for any clickable button: "Start", "Next", "Confirm", "OK", "Tap to Continue", "Claim", or any similar action button.
-2. If you find such a button, return ONLY its center pixel coordinates as (X, Y).
-3. If no button is visible, return (540, 960) to tap the center of the screen.
-
-The frame resolution is {w}x{h} pixels. Return ONLY the coordinates in format (X, Y). No explanation."""
-
-
-def handle_ui_menu(frame: np.ndarray, controller, brain: QwenVisionBrain):
-    """
-    STATE 1: UI_MENU -- Qwen reads the menu and clicks the action button.
-    """
-    h, w = frame.shape[:2]
-    prompt = UI_MENU_PROMPT.format(w=w, h=h)
+    prompt = STATIC_SCREEN_PROMPT.format(w=w, h=h, cx=w // 2, cy=h // 2)
 
     coords = brain.ask_for_coordinates(frame, prompt)
     if coords is not None:
@@ -312,138 +260,14 @@ def handle_ui_menu(frame: np.ndarray, controller, brain: QwenVisionBrain):
         # Clamp to frame bounds
         x = max(0, min(x, w - 1))
         y = max(0, min(y, h - 1))
-        logger.info("UI_MENU: Qwen says click (%d, %d)", x, y)
+        logger.info("STATIC: Qwen says click (%d, %d)", x, y)
         controller.click(x, y)
     else:
         # Fallback: tap center to dismiss
-        logger.info("UI_MENU: Qwen parse failed, tapping center")
+        logger.info("STATIC: Qwen parse failed, tapping center")
         controller.click(w // 2, h // 2)
 
     time.sleep(0.5)
-
-
-# ===========================================================================
-# State 2: Skill Selection (Qwen picks from priority list)
-# ===========================================================================
-
-SKILL_SELECT_PROMPT = """\
-You are a game automation agent for the mobile game Survivor.io.
-The screenshot shows a "Skill Choice" overlay with skill cards to choose from.
-
-SKILL PRIORITY (pick the HIGHEST priority skill you can see):
-{priority}
-
-INSTRUCTIONS:
-1. Read the skill names on each card in the screenshot.
-2. Pick the highest-priority skill from the list above.
-3. If NONE of the priority skills are visible, look for a "Refresh" or "Reroll" button.
-4. If neither priority skills nor Refresh/Reroll are visible, pick the leftmost card.
-5. Return ONLY the center pixel coordinates of the card or button to click as (X, Y).
-
-The frame resolution is {w}x{h} pixels. Return ONLY coordinates in format (X, Y). No explanation."""
-
-
-def handle_skill_select(frame: np.ndarray, controller, brain: QwenVisionBrain):
-    """
-    STATE 2: SKILL_SELECT -- Qwen reads skill cards and picks the best one.
-    """
-    h, w = frame.shape[:2]
-    prompt = SKILL_SELECT_PROMPT.format(
-        priority=SKILL_PRIORITY_TEXT,
-        w=w, h=h,
-    )
-
-    coords = brain.ask_for_coordinates(frame, prompt)
-    if coords is not None:
-        x, y = coords
-        x = max(0, min(x, w - 1))
-        y = max(0, min(y, h - 1))
-        logger.info("SKILL_SELECT: Qwen says click (%d, %d)", x, y)
-        controller.click(x, y)
-    else:
-        # Fallback: pick leftmost card
-        fallback_x = w // 6
-        fallback_y = int(h * 0.44)
-        logger.info("SKILL_SELECT: Qwen parse failed, clicking leftmost card (%d, %d)",
-                     fallback_x, fallback_y)
-        controller.click(fallback_x, fallback_y)
-
-    time.sleep(0.3)
-    # Double-tap for confirmation dialogs
-    time.sleep(0.2)
-    if coords is not None:
-        controller.click(coords[0], coords[1])
-    else:
-        controller.click(w // 6, int(h * 0.44))
-    time.sleep(0.3)
-
-
-# ===========================================================================
-# State 3: Gameplay (Pure OpenCV -- identical to legacy bot)
-# ===========================================================================
-
-def handle_gameplay(frame: np.ndarray, controller):
-    """
-    STATE 3: GAMEPLAY (XP Vacuum)
-
-    No UI overlays present -- the game is actively running.
-    Strategy: move the player toward the densest cluster of XP gems.
-
-    Steps:
-        1. Convert frame to HSV
-        2. Create masks for green, blue, and gold XP gems
-        3. Combine masks and find the center of mass (CoM) of XP pixels
-        4. Calculate the vector from player center to XP CoM
-        5. Normalize and send as joystick input
-
-    If no XP is visible, hold still (the character auto-attacks anyway).
-    """
-    h, w = frame.shape[:2]
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-
-    # Build combined XP gem mask
-    combined_mask = np.zeros((h, w), dtype=np.uint8)
-    for xp_range in XP_HSV_RANGES:
-        mask = cv2.inRange(hsv, xp_range["lower"], xp_range["upper"])
-        combined_mask = cv2.bitwise_or(combined_mask, mask)
-
-    # Morphological cleanup
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, kernel)
-    combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, kernel)
-
-    # Calculate center of mass of XP pixels
-    xp_pixels = cv2.countNonZero(combined_mask)
-    if xp_pixels < XP_MIN_PIXELS:
-        logger.debug("GAMEPLAY: No significant XP detected (%d px), holding", xp_pixels)
-        controller.joystick_stop()
-        return
-
-    moments = cv2.moments(combined_mask)
-    if moments["m00"] == 0:
-        controller.joystick_stop()
-        return
-
-    xp_cx = int(moments["m10"] / moments["m00"])
-    xp_cy = int(moments["m01"] / moments["m00"])
-
-    # Direction vector from player to XP center of mass
-    player_cx = w // 2
-    player_cy = h // 2
-    dx = xp_cx - player_cx
-    dy = xp_cy - player_cy
-    dist = max((dx ** 2 + dy ** 2) ** 0.5, 1.0)
-
-    # Normalize to joystick magnitude
-    norm_dx = int((dx / dist) * JOYSTICK_MAGNITUDE)
-    norm_dy = int((dy / dist) * JOYSTICK_MAGNITUDE)
-
-    logger.debug(
-        "GAMEPLAY: XP CoM=(%d, %d), player=(%d, %d), joystick=(%d, %d), %d px",
-        xp_cx, xp_cy, player_cx, player_cy, norm_dx, norm_dy, xp_pixels,
-    )
-
-    controller.joystick_start(norm_dx, norm_dy, JOYSTICK_X, JOYSTICK_Y)
 
 
 # ===========================================================================
@@ -451,16 +275,16 @@ def handle_gameplay(frame: np.ndarray, controller):
 # ===========================================================================
 
 def main():
-    """Entry point: parse args, load model, run the hybrid FSM loop."""
+    """Entry point: parse args, load model, run the frame-diff + playback loop."""
     parser = argparse.ArgumentParser(
-        description="Survivor.io Bot - Hybrid Qwen3-VL + OpenCV Brain",
+        description="Survivor.io Bot - Frame-Diff + Playback Brain",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  sudo python3 main.py                        # AirPlay + Qwen (default)\n"
             "  sudo python3 main.py --model-path /path     # Custom model weights\n"
             "  python3 main.py --mock                       # Test without hardware\n"
-            "  python3 main.py --mock --no-model            # OpenCV only, no Qwen\n"
+            "  python3 main.py --mock --no-model            # Playback only, no Qwen\n"
         ),
     )
     parser.add_argument(
@@ -489,11 +313,31 @@ def main():
     )
     parser.add_argument(
         "--no-model", action="store_true",
-        help="Skip Qwen model loading. UI states will use fallback taps.",
+        help="Skip Qwen model loading. Static screens will use center-tap fallback.",
     )
     parser.add_argument(
         "--model-path", type=str, default=QWEN_MODEL_PATH,
         help=f"Path or HF hub ID for the Qwen VL model (default: {QWEN_MODEL_PATH}).",
+    )
+    parser.add_argument(
+        "--sequence", type=str, default=DEFAULT_SEQUENCE,
+        help=f"Path to sequence JSON file (default: {DEFAULT_SEQUENCE}).",
+    )
+    parser.add_argument(
+        "--start-phase", type=str, default="menu",
+        help="Initial playback phase (default: menu).",
+    )
+    parser.add_argument(
+        "--gameplay-phase", type=str, default="gameplay",
+        help="Phase to switch to after start phase completes (default: gameplay).",
+    )
+    parser.add_argument(
+        "--diff-threshold", type=float, default=3.0,
+        help="FrameDiffDetector threshold for static detection (default: 3.0).",
+    )
+    parser.add_argument(
+        "--static-after", type=int, default=5,
+        help="Consecutive matching frames before declaring static (default: 5).",
     )
     args = parser.parse_args()
 
@@ -506,9 +350,10 @@ def main():
     capture_mode = "mock" if args.mock else args.capture_mode
     mock_image = args.mock_image or os.path.join(REF_DIR, "ui", "skill_choice.jpg")
 
-    logger.info("=== Survivor.io Bot (Hybrid Qwen + OpenCV) ===")
+    logger.info("=== Survivor.io Bot (Frame-Diff + Playback) ===")
     logger.info("Capture mode: %s", capture_mode)
     logger.info("Model path: %s", args.model_path)
+    logger.info("Sequence: %s", args.sequence)
 
     # --- Graceful shutdown ---
     running = True
@@ -522,11 +367,15 @@ def main():
     signal.signal(signal.SIGTERM, signal_handler)
 
     # --- Initialize Qwen VL Brain ---
-    brain = QwenVisionBrain(model_path=args.model_path)
-    if not args.no_model:
+    if not args.no_model and not _HAS_MODEL_DEPS:
+        logger.error("torch/transformers/PIL not installed. Use --no-model or install deps.")
+        sys.exit(1)
+
+    brain = QwenVisionBrain(model_path=args.model_path) if _HAS_MODEL_DEPS else None
+    if brain is not None and not args.no_model:
         brain.load()
     else:
-        logger.info("Qwen model skipped (--no-model). UI states will use fallback taps.")
+        logger.info("Qwen model skipped (--no-model). Static screens will use center-tap fallback.")
 
     # --- Initialize Controller ---
     controller = BluetoothMouseController()
@@ -549,35 +398,49 @@ def main():
     )
 
     # --- Calibrate from first frame ---
+    frame_w = FRAME_W
+    frame_h = FRAME_H
+    joystick_x = JOYSTICK_X
+    joystick_y = JOYSTICK_Y
+
     try:
         first_frame = vision.grab_frame()
         actual_h, actual_w = first_frame.shape[:2]
         logger.info("Frame dimensions: %dx%d", actual_w, actual_h)
 
-        global FRAME_W, FRAME_H, PLAYER_CX, PLAYER_CY, JOYSTICK_X, JOYSTICK_Y
-        if actual_w != FRAME_W or actual_h != FRAME_H:
+        if actual_w != frame_w or actual_h != frame_h:
             logger.info("Adjusting geometry: assumed %dx%d, actual %dx%d",
-                        FRAME_W, FRAME_H, actual_w, actual_h)
-            FRAME_W = actual_w
-            FRAME_H = actual_h
-            PLAYER_CX = FRAME_W // 2
-            PLAYER_CY = FRAME_H // 2
-            JOYSTICK_X = FRAME_W // 2
-            JOYSTICK_Y = int(FRAME_H * 0.72)
+                        frame_w, frame_h, actual_w, actual_h)
+            frame_w = actual_w
+            frame_h = actual_h
+            joystick_x = frame_w // 2
+            joystick_y = int(frame_h * 0.72)
 
         controller.calibrate(actual_w, actual_h)
         controller.corner_reset()
     except RuntimeError as e:
         logger.warning("Could not grab calibration frame: %s", e)
 
-    # --- Main FSM Loop ---
+    # --- Initialize FrameDiffDetector ---
+    diff_detector = FrameDiffDetector(
+        threshold=args.diff_threshold,
+        static_after=args.static_after,
+    )
+
+    # --- Initialize SequencePlayer ---
+    player = SequencePlayer(
+        sequence_path=args.sequence,
+        joystick_x=joystick_x,
+        joystick_y=joystick_y,
+    )
+    player.set_phase(args.start_phase)
+
+    # --- Main Loop ---
     tick_interval = 1.0 / args.tick_rate
     tick_count = 0
-    last_state = None
-    joystick_active = False
-    last_qwen_call = 0.0  # Throttle Qwen calls
+    last_qwen_call = 0.0
 
-    logger.info("Starting hybrid FSM loop at %.1f ticks/sec", args.tick_rate)
+    logger.info("Starting frame-diff + playback loop at %.1f ticks/sec", args.tick_rate)
 
     try:
         while running:
@@ -591,54 +454,45 @@ def main():
                 time.sleep(1.0)
                 continue
 
-            # 2. Lightweight state detection (OpenCV only -- fast)
-            state = detect_state(frame)
+            # 2. Classify screen via frame diff
+            screen_state = diff_detector.update(frame)
 
-            # Log state transitions
-            if state != last_state:
-                logger.info("State transition: %s -> %s", last_state, state)
-                if last_state == "GAMEPLAY" and joystick_active:
-                    controller.joystick_stop()
-                    joystick_active = False
-                last_state = state
-
-            # 3. Dispatch to state handler
+            # 3. Dispatch
             now = time.monotonic()
 
-            if state == "SKILL_SELECT":
-                # Qwen handles skill card reading with cooldown
-                if brain.model is not None and (now - last_qwen_call) >= QWEN_COOLDOWN:
-                    handle_skill_select(frame, controller, brain)
-                    last_qwen_call = time.monotonic()
-                elif brain.model is None:
-                    # Fallback without model: click leftmost card
-                    h, w = frame.shape[:2]
-                    logger.info("SKILL_SELECT: No model, clicking leftmost card")
-                    controller.click(w // 6, int(h * 0.44))
-                    time.sleep(0.5)
+            if screen_state == "static":
+                # Pause playback, handle static screen
+                player.stop(controller)
 
-            elif state == "UI_MENU":
-                # Qwen handles menu/popup button detection with cooldown
-                if brain.model is not None and (now - last_qwen_call) >= QWEN_COOLDOWN:
-                    handle_ui_menu(frame, controller, brain)
+                has_model = brain is not None and brain.model is not None
+                if has_model and (now - last_qwen_call) >= QWEN_COOLDOWN:
+                    handle_static_screen(frame, controller, brain)
                     last_qwen_call = time.monotonic()
-                elif brain.model is None:
-                    # Fallback: tap center
+                elif not has_model and (now - last_qwen_call) >= QWEN_COOLDOWN:
+                    # No-model fallback: tap center
                     h, w = frame.shape[:2]
-                    logger.info("UI_MENU: No model, tapping center")
+                    logger.info("STATIC (no-model): tapping center (%d, %d)", w // 2, h // 2)
                     controller.click(w // 2, h // 2)
+                    last_qwen_call = time.monotonic()
                     time.sleep(0.5)
 
-            elif state == "GAMEPLAY":
-                # Pure OpenCV -- runs every tick, no Qwen needed
-                handle_gameplay(frame, controller)
-                joystick_active = True
+                diff_detector.reset()  # expect screen to change after our action
+            else:
+                # Run playback sequence
+                phase_done = player.tick(controller)
+
+                # Auto-advance from start phase to gameplay phase
+                if phase_done and player.current_phase == args.start_phase:
+                    logger.info("Start phase '%s' complete, switching to '%s'",
+                                args.start_phase, args.gameplay_phase)
+                    player.set_phase(args.gameplay_phase)
 
             # 4. Periodic status
             tick_count += 1
             if tick_count % max(int(args.tick_rate * 5), 1) == 0:
-                logger.info("Tick %d | state=%s | frame=%dx%d",
-                            tick_count, state, frame.shape[1], frame.shape[0])
+                logger.info("Tick %d | screen=%s | phase=%s | frame=%dx%d",
+                            tick_count, screen_state, player.current_phase,
+                            frame.shape[1], frame.shape[0])
 
             # 5. Health check (~30s)
             if tick_count % max(int(args.tick_rate * 30), 1) == 0:
@@ -653,8 +507,7 @@ def main():
 
     finally:
         logger.info("Cleaning up...")
-        if joystick_active:
-            controller.joystick_stop()
+        player.stop(controller)
         vision.release()
         controller.shutdown()
         logger.info("Bot stopped.")
