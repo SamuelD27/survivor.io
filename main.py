@@ -4,18 +4,19 @@ main.py - Frame-Diff + Playback Brain for Survivor.io Bot
 Architecture:
     FrameDiffDetector  -- Classifies screen as 'static' or 'dynamic'
     SequencePlayer     -- Plays hardcoded action sequences (menu nav, gameplay)
-    QwenVisionBrain    -- Handles static screens (skill choice, menus, popups)
+    CVBrain            -- OpenCV template matching for static screens (default)
+    QwenVisionBrain    -- Qwen VL model for static screens (opt-in via --use-qwen)
 
 Two-mode loop:
     DYNAMIC  -- SequencePlayer drives joystick / menu clicks
-    STATIC   -- Qwen VL reads the screen and clicks the best action
+    STATIC   -- CVBrain (or Qwen) reads the screen and clicks the best action
 
 Vision (AirPlay) and Control (Bluetooth HID) are untouched from the legacy bot.
 
 Usage:
-    sudo python3 main.py                          # AirPlay + Qwen3-VL
+    sudo python3 main.py                          # AirPlay + OpenCV (default)
+    sudo python3 main.py --use-qwen               # Use Qwen VL instead of OpenCV
     sudo python3 main.py --mock                   # Mock mode, no hardware
-    sudo python3 main.py --mock --no-model         # No Qwen, tap center on static
     sudo python3 main.py --mock --tick-rate 5      # Slow ticks for debugging
 """
 
@@ -33,9 +34,10 @@ import numpy as np
 from controller import BluetoothMouseController
 from frame_diff import FrameDiffDetector
 from playback import SequencePlayer
+from cv_brain import CVBrain
 from vision import FrameGrabber
 
-# Qwen VL dependencies -- optional for --no-model mode
+# Qwen VL dependencies -- optional, only needed with --use-qwen
 try:
     import torch
     from PIL import Image
@@ -70,8 +72,8 @@ FRAME_H = 1920
 JOYSTICK_X = FRAME_W // 2
 JOYSTICK_Y = int(FRAME_H * 0.72)
 
-# How long to wait between Qwen calls to avoid hammering the model (seconds)
-QWEN_COOLDOWN = 1.5
+# How long to wait between static screen actions (seconds)
+STATIC_COOLDOWN = 1.5
 
 # ---------------------------------------------------------------------------
 # Unified Qwen prompt for ALL static screens
@@ -281,10 +283,9 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  sudo python3 main.py                        # AirPlay + Qwen (default)\n"
-            "  sudo python3 main.py --model-path /path     # Custom model weights\n"
+            "  sudo python3 main.py                        # AirPlay + OpenCV (default)\n"
+            "  sudo python3 main.py --use-qwen             # Use Qwen VL instead of OpenCV\n"
             "  python3 main.py --mock                       # Test without hardware\n"
-            "  python3 main.py --mock --no-model            # Playback only, no Qwen\n"
         ),
     )
     parser.add_argument(
@@ -312,8 +313,8 @@ def main():
         help="Skip Bluetooth setup.",
     )
     parser.add_argument(
-        "--no-model", action="store_true",
-        help="Skip Qwen model loading. Static screens will use center-tap fallback.",
+        "--use-qwen", action="store_true",
+        help="Use Qwen VL model for static screens instead of OpenCV.",
     )
     parser.add_argument(
         "--model-path", type=str, default=QWEN_MODEL_PATH,
@@ -339,11 +340,16 @@ def main():
         "--static-after", type=int, default=5,
         help="Consecutive matching frames before declaring static (default: 5).",
     )
+    parser.add_argument(
+        "--log-level", type=str, default="DEBUG",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging verbosity (default: DEBUG).",
+    )
     args = parser.parse_args()
 
     # --- Logging ---
     logging.basicConfig(
-        level=logging.DEBUG,
+        level=getattr(logging, args.log_level),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
@@ -366,16 +372,26 @@ def main():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    # --- Initialize Qwen VL Brain ---
-    if not args.no_model and not _HAS_MODEL_DEPS:
-        logger.error("torch/transformers/PIL not installed. Use --no-model or install deps.")
-        sys.exit(1)
-
-    brain = QwenVisionBrain(model_path=args.model_path) if _HAS_MODEL_DEPS else None
-    if brain is not None and not args.no_model:
-        brain.load()
+    # --- Initialize Brain (OpenCV default, Qwen opt-in) ---
+    cv_brain = CVBrain()
+    qwen_brain = None
+    if args.use_qwen:
+        if not _HAS_MODEL_DEPS:
+            logger.error("torch/transformers/PIL not installed. Cannot use --use-qwen.")
+            sys.exit(1)
+        qwen_brain = QwenVisionBrain(model_path=args.model_path)
+        qwen_brain.load()
+        logger.info("Using Qwen VL model for static screens.")
     else:
-        logger.info("Qwen model skipped (--no-model). Static screens will use center-tap fallback.")
+        logger.info("Using OpenCV template matching for static screens.")
+
+    # --- Initialize Vision FIRST (starts UxPlay so AirPlay is available) ---
+    logger.info("Initializing frame grabber (mode=%s)", capture_mode)
+    vision = FrameGrabber(
+        mode=capture_mode,
+        device=args.device,
+        mock_image=mock_image,
+    )
 
     # --- Initialize Controller ---
     controller = BluetoothMouseController()
@@ -385,19 +401,28 @@ def main():
         logger.info("Waiting for iPhone to connect via Bluetooth...")
         logger.info("On iPhone: Settings > Bluetooth > tap 'gx10-380b'")
         controller.wait_for_connection()
-        logger.info("Bluetooth connected! Now start AirPlay mirroring.")
+        logger.info("Bluetooth connected!")
+        logger.info("Now open the game and start AirPlay mirroring.")
+        logger.info("You have 30 seconds before the bot starts...")
+        for i in range(30, 0, -1):
+            logger.info("  Starting in %d seconds... (Ctrl+C to abort)", i)
+            time.sleep(1)
+        logger.info("Starting bot NOW!")
     else:
         logger.info("Bluetooth skipped (mock=%s, no_bt=%s)", args.mock, args.no_bt)
 
-    # --- Initialize Vision ---
-    logger.info("Initializing frame grabber (mode=%s)", capture_mode)
-    vision = FrameGrabber(
-        mode=capture_mode,
-        device=args.device,
-        mock_image=mock_image,
-    )
+    # --- Delete stale frame and calibrate from fresh one ---
+    frame_path = "/tmp/latest_frame.jpg"
+    if os.path.exists(frame_path):
+        os.remove(frame_path)
+        logger.info("Removed stale frame, waiting for fresh AirPlay frame...")
+        for _ in range(120):  # wait up to 12s for a new frame
+            time.sleep(0.1)
+            if os.path.exists(frame_path):
+                break
+        else:
+            logger.warning("No fresh frame arrived within timeout")
 
-    # --- Calibrate from first frame ---
     frame_w = FRAME_W
     frame_h = FRAME_H
     joystick_x = JOYSTICK_X
@@ -438,7 +463,7 @@ def main():
     # --- Main Loop ---
     tick_interval = 1.0 / args.tick_rate
     tick_count = 0
-    last_qwen_call = 0.0
+    last_static_call = 0.0
 
     logger.info("Starting frame-diff + playback loop at %.1f ticks/sec", args.tick_rate)
 
@@ -461,22 +486,14 @@ def main():
             now = time.monotonic()
 
             if screen_state == "static":
-                has_model = brain is not None and brain.model is not None
-                if has_model and (now - last_qwen_call) >= QWEN_COOLDOWN:
-                    # Pause playback, let Qwen handle the static screen
+                if (now - last_static_call) >= STATIC_COOLDOWN:
                     player.stop(controller)
-                    handle_static_screen(frame, controller, brain)
-                    last_qwen_call = time.monotonic()
-                    diff_detector.reset()  # expect screen to change after click
-                elif not has_model and (now - last_qwen_call) >= QWEN_COOLDOWN:
-                    # No-model fallback: tap center
-                    player.stop(controller)
-                    h, w = frame.shape[:2]
-                    logger.info("STATIC (no-model): tapping center (%d, %d)", w // 2, h // 2)
-                    controller.click(w // 2, h // 2)
-                    last_qwen_call = time.monotonic()
-                    time.sleep(0.5)
-                    diff_detector.reset()  # expect screen to change after click
+                    if args.use_qwen and qwen_brain is not None and qwen_brain.model is not None:
+                        handle_static_screen(frame, controller, qwen_brain)
+                    else:
+                        cv_brain.handle_static_screen(frame, controller)
+                    last_static_call = time.monotonic()
+                    diff_detector.reset()
             else:
                 # Run playback sequence
                 phase_done = player.tick(controller)
