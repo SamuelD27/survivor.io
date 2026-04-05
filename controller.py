@@ -427,7 +427,7 @@ class BluetoothMouseController:
             })
             logger.info("HID profile registered with SDP record")
         except dbus.exceptions.DBusException as e:
-            if "AlreadyExists" in str(e):
+            if "AlreadyExists" in str(e) or "already registered" in str(e).lower():
                 logger.info("HID profile already registered")
             else:
                 raise
@@ -549,7 +549,7 @@ class BluetoothMouseController:
         self.cursor_x += dx
         self.cursor_y += dy
 
-    def _move_to(self, target_x, target_y, step_size=15, step_delay=0.002):
+    def _move_to(self, target_x, target_y, step_size=15, step_delay=0.03):
         """
         Move the cursor to an absolute target via chunked relative reports.
 
@@ -582,14 +582,23 @@ class BluetoothMouseController:
         Drive the cursor to the top-left corner (0, 0) by flooding with
         max-negative deltas. This establishes a known cursor position
         since we can't read the real AssistiveTouch cursor location.
+
+        Sends movement-only reports (no button) to avoid any stray
+        click/drag events that could interfere with subsequent actions.
         """
         logger.info("Corner reset: driving cursor to (0, 0)")
+
         # Send enough max-negative reports to cover any screen size.
-        # iPhone 15 is ~393x852 points. 20 reports of -127 = 2540 units,
-        # more than enough even with acceleration.
+        # No button held -- avoids stray click at (0,0) on release,
+        # and avoids drag interpretation that confuses iOS click state.
         for _ in range(20):
             self._send_report(0x00, -127, -127)
-            time.sleep(0.002)
+            time.sleep(0.003)
+
+        # Final idle report to confirm pointer stopped
+        time.sleep(0.02)
+        self._send_report(0x00, 0, 0)
+        time.sleep(0.05)
 
         self.cursor_x = 0
         self.cursor_y = 0
@@ -600,20 +609,29 @@ class BluetoothMouseController:
     # Public Input Methods
     # -------------------------------------------------------------------
 
-    def calibrate(self, frame_w, frame_h, screen_points_w=393, screen_points_h=852):
+    def calibrate(self, frame_w, frame_h, screen_points_w=393, screen_points_h=852,
+                  tracking_factor_x=2.89, tracking_factor_y=2.31):
         """
-        Set coordinate scaling from frame pixels to iOS screen points.
+        Set coordinate scaling from frame pixels to HID delta units.
+
+        Incorporates iOS AssistiveTouch tracking speed compensation.
+        The tracking factors were measured empirically: iOS multiplies each
+        HID delta by this factor, so we divide to compensate.
 
         Args:
             frame_w, frame_h: AirPlay frame dimensions in pixels.
             screen_points_w, screen_points_h: iPhone screen in UIKit points.
                 iPhone 15 default: 393x852.
+            tracking_factor_x, tracking_factor_y: iOS tracking speed multipliers.
+                Measured at below-medium tracking speed (2026-03-21).
         """
-        self.scale_x = screen_points_w / frame_w
-        self.scale_y = screen_points_h / frame_h
+        self.scale_x = screen_points_w / frame_w / tracking_factor_x
+        self.scale_y = screen_points_h / frame_h / tracking_factor_y
         logger.info(
-            "Calibrated: frame %dx%d -> screen %dx%d points, scale=(%.3f, %.3f)",
+            "Calibrated: frame %dx%d -> screen %dx%d points, "
+            "tracking=(%.2f, %.2f), effective_scale=(%.4f, %.4f)",
             frame_w, frame_h, screen_points_w, screen_points_h,
+            tracking_factor_x, tracking_factor_y,
             self.scale_x, self.scale_y,
         )
 
@@ -622,16 +640,38 @@ class BluetoothMouseController:
         return int(frame_x * self.scale_x), int(frame_y * self.scale_y)
 
     def click(self, x, y, button=0x01):
-        """Move the cursor to (x, y) in frame coords and perform a click."""
+        """Move the cursor to (x, y) in frame coords and perform a click.
+
+        Uses the iOS idle-settle-click protocol:
+        1. Move to target
+        2. Send idle reports (no movement, no buttons) to signal pointer stopped
+        3. Settle pause so iOS transitions pointer to 'stationary' state
+        4. Press button
+        5. Hold (no reports) so iOS tap recognizer sees no movement
+        6. Release button
+        """
         cx, cy = self._to_cursor_coords(x, y)
         logger.info("Click at frame=(%d, %d) cursor=(%d, %d), button=0x%02X",
                      x, y, cx, cy, button)
 
-        # Always corner reset to eliminate accumulated drift from acceleration
+        # Corner reset to establish known cursor position
         self.corner_reset()
         self._move_to(cx, cy)
-        self._send_report(button, 0, 0)
+
+        # Idle reports: explicitly signal pointer has stopped moving
         time.sleep(0.05)
+        self._send_report(0x00, 0, 0)
+        time.sleep(0.05)
+        self._send_report(0x00, 0, 0)
+
+        # Settle: let iOS register pointer as stationary
+        time.sleep(0.1)
+
+        # Press (no movement delta)
+        self._send_report(button, 0, 0)
+        # Hold -- send nothing so tap recognizer sees zero movement
+        time.sleep(0.2)
+        # Release
         self._send_report(0x00, 0, 0)
 
     def drag(self, x1, y1, x2, y2, duration=0.5):
@@ -703,6 +743,50 @@ class BluetoothMouseController:
         """Release the virtual joystick."""
         logger.info("Joystick stop")
         self._send_report(0x00, 0, 0)
+
+    def circle_move(self, joystick_frame_x, joystick_frame_y,
+                    loops=3, radius=10, hold_time=0.2):
+        """
+        Move the character in a wide pattern via the virtual joystick.
+
+        Uses the floating joystick: press anywhere on the left side of
+        screen, then drag. Each direction is a separate press-drag-release
+        cycle to prevent cumulative drift from iOS acceleration asymmetry.
+        """
+        jx, jy = self._to_cursor_coords(joystick_frame_x, joystick_frame_y)
+        logger.info("Circle move: joystick frame=(%d,%d) cursor=(%d,%d) loops=%d",
+                    joystick_frame_x, joystick_frame_y, jx, jy, loops)
+
+        # 8 directions for wide coverage of the arena
+        r = radius
+        d = int(r * 0.707)
+        directions = [
+            (r, 0), (d, d), (0, r), (-d, d),
+            (-r, 0), (-d, -d), (0, -r), (d, -d),
+        ]
+
+        for _ in range(loops):
+            for dx, dy in directions:
+                # Fresh press-drag-release for each direction.
+                # This prevents drift because each cycle starts from
+                # the floating joystick's auto-centered position.
+                self.corner_reset()
+                self._move_to(jx, jy)
+
+                # Idle + settle before press (same as click protocol)
+                time.sleep(0.05)
+                self._send_report(0x00, 0, 0)
+                time.sleep(0.05)
+
+                # Press, drag in direction, hold
+                self._send_report(0x01, 0, 0)
+                time.sleep(0.02)
+                self._send_report(0x01, dx, dy)
+                time.sleep(hold_time)
+
+                # Release -- joystick auto-centers
+                self._send_report(0x00, 0, 0)
+                time.sleep(0.05)
 
     # -------------------------------------------------------------------
     # Lifecycle

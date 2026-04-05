@@ -37,6 +37,10 @@ log/
 # OS
 .DS_Store
 Thumbs.db
+._*
+
+# Superpowers skill cache
+docs/superpowers/
 
 # Dev artifacts
 checking/

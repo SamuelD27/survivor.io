@@ -325,8 +325,8 @@ def main():
         help=f"Path to sequence JSON file (default: {DEFAULT_SEQUENCE}).",
     )
     parser.add_argument(
-        "--start-phase", type=str, default="menu",
-        help="Initial playback phase (default: menu).",
+        "--start-phase", type=str, default="gameplay",
+        help="Initial playback phase (default: gameplay).",
     )
     parser.add_argument(
         "--gameplay-phase", type=str, default="gameplay",
@@ -402,11 +402,11 @@ def main():
         logger.info("On iPhone: Settings > Bluetooth > tap 'gx10-380b'")
         controller.wait_for_connection()
         logger.info("Bluetooth connected!")
-        logger.info("Now open the game and start AirPlay mirroring.")
-        logger.info("You have 30 seconds before the bot starts...")
-        for i in range(30, 0, -1):
-            logger.info("  Starting in %d seconds... (Ctrl+C to abort)", i)
-            time.sleep(1)
+        logger.info("")
+        logger.info(">>> Open the game and enter a level. <<<")
+        logger.info(">>> Press ENTER when ready to start the bot. <<<")
+        logger.info("")
+        input("Press ENTER to start...")
         logger.info("Starting bot NOW!")
     else:
         logger.info("Bluetooth skipped (mock=%s, no_bt=%s)", args.mock, args.no_bt)
